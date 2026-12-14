@@ -27,7 +27,7 @@ import { Component, Suspense, useState, useEffect, useRef } from "react";
 import { FaDiscord } from "react-icons/fa";
 import {
   IcBell, IcCameraVideo, IcCheckCircle, IcChat, IcController, IcFolder, IcGear, IcGithub,
-  IcHeadphones, IcHome, IcInfo, IcJoystick, IcLogout, IcMic, IcPhone,
+  IcHeadphones, IcHome, IcInfo, IcJoystick, IcLogout, IcMic, IcPanel, IcPhone,
   IcRefresh, IcSmartphone, IcSpeaker, IcStatus, IcUser, IcWarn,
 } from "./components/Icons";
 
@@ -60,6 +60,7 @@ import { startVideoVisibility, stopVideoVisibility } from "./videoVisibility";
 import { initVideoRelay } from "./videoRelay";
 import { initKeepAwake, releaseKeepAwake, setKeepAwakeEnabled, setKeepAwakeReason } from "./keepAwake";
 import { DiscordExpandedModal } from "./components/DiscordExpanded";
+import { NavLayoutSettings } from "./components/NavLayoutSettings";
 import { ChatFullscreenModal } from "./components/ChatFullscreen";
 import { openIncomingCall } from "./components/IncomingCall";
 import { openStreamNotification } from "./components/StreamNotification";
@@ -2356,9 +2357,9 @@ const MenuEntryToggle = () => {
 // Réglages rangés par catégorie (demande utilisateur du 22/11 : une seule
 // longue page était une « usine à gaz »). Même panneau dans le QAM et dans la
 // vue agrandie ; la dernière catégorie ouverte est retenue.
-type CfgCat = "account" | "status" | "sound" | "notifs" | "video" | "general";
+type CfgCat = "account" | "status" | "sound" | "notifs" | "video" | "general" | "layout";
 const CFG_CAT_KEY = "steamcord_cfg_cat";
-const CFG_CATS: CfgCat[] = ["account", "status", "sound", "notifs", "video", "general"];
+const CFG_CATS: CfgCat[] = ["account", "status", "sound", "notifs", "video", "general", "layout"];
 const readCfgCat = (): CfgCat => {
   try { const v = localStorage.getItem(CFG_CAT_KEY) as CfgCat; if (CFG_CATS.includes(v)) return v; } catch {}
   return "account";
@@ -2417,6 +2418,10 @@ const CfgCatContent = ({ cat }: { cat: CfgCat }) => {
       <HostFeature name="keep_awake"><KeepAwakeSetting /></HostFeature>
       <DiagnosticsSetting action="get_video_diagnostics" label={t("video_diagnostics")} description={t("video_diagnostics_desc")} />
     </>;
+    case "layout": return <>
+      <CfgHead icon={<IcPanel />}>{t("cfg_cat_layout")}</CfgHead>
+      <NavLayoutSettings />
+    </>;
     default: return <>
       <CfgHead icon={<IcChat />}>{t("config_open_on")}</CfgHead>
       <OpenViewConfig />
@@ -2440,7 +2445,7 @@ const ConfigPanel = () => {
   const setCat = (c: CfgCat) => { setCatState(c); try { localStorage.setItem(CFG_CAT_KEY, c); } catch {} };
   const icons: Record<CfgCat, any> = {
     account: <IcUser />, status: <IcController />, sound: <IcHeadphones />,
-    notifs: <IcBell />, video: <IcCameraVideo />, general: <IcGear />,
+    notifs: <IcBell />, video: <IcCameraVideo />, general: <IcGear />, layout: <IcPanel />,
   };
   const btn = (c: CfgCat) => (
     <TabBtn key={c} active={cat === c} focused={focus === c} fontSize={12}

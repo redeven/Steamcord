@@ -134,6 +134,21 @@ export const chromeHideMarkerRef = (el: HTMLDivElement | null) => {
   [0, 300, 800].forEach((ms) => setTimeout(() => hideDialogChromeFrom(el), ms));
 };
 
+// Steam's dialog pads the expanded view by ~48 CSS px above and below; on a
+// Deck (533 px CSS high) that is a fifth of the screen left empty. Returns the
+// modal box (first absolute/fixed ancestor) once its vertical padding is trimmed.
+export const trimModalPadding = (marker: HTMLElement, px: number): HTMLElement | null => {
+  const win = marker.ownerDocument?.defaultView;
+  if (!win || !marker.isConnected) return null;
+  for (let p = marker.parentElement; p; p = p.parentElement) {
+    setOwned(p, marker, "padding-top", `${px}px`);
+    setOwned(p, marker, "padding-bottom", `${px}px`);
+    const pos = win.getComputedStyle(p).position;
+    if (pos === "absolute" || pos === "fixed") return p;
+  }
+  return null;
+};
+
 // A fullscreen modal outranks Steam's header/footer only while no side menu
 // is open. Keep Steam's native stacking order while Main Menu or QAM is shown.
 const videoLayers = new Map<HTMLElement, Set<HTMLElement>>();

@@ -1,5 +1,5 @@
 import { ConversationShortcuts } from "./ConversationShortcuts";
-import { sourceOrder, useUiPreference } from "../uiPreferences";
+import { navOrder, useHiddenNav, useUiPreference } from "../uiPreferences";
 // Vue Discord étendue native Steam : aucune BrowserView CEF pré-Vesktop.
 import { Focusable, ModalRoot, NavEntryPositionPreferences, showModal } from "@decky/ui";
 import { call } from "@decky/api";
@@ -9,9 +9,10 @@ import { ExpandedNavContext } from "./ExpandedNav";
 import { useSteamcordState } from "../hooks/useSteamcordState";
 import { EVENT_ACTIVE, EventDetail, SCEvent, whenLabel } from "./EventsPanel";
 import { DANGER, FULL_BLEED, ONLINE, chromeHideMarkerRef, focusHalo, listHalo } from "./Styled";
-import { IcBell, IcChat, IcGear, IcPanel, IcPhone, IcUser, SteamcordLogo } from "./Icons";
+import { trimModalPadding } from "../modalLayout";
+import { IcBell, IcChat, IcGear, IcPanel, IcPhone, SteamcordLogo } from "./Icons";
 import { t } from "../i18n";
-import { FaUserFriends } from "react-icons/fa";
+import { navIcon, navLabel } from "./NavLayoutSettings";
 import { FriendsHub, activityLine } from "./FriendsHub";
 import { GuildMembers } from "./GuildMembers";
 import { openPersonMenu } from "./PersonMenu";
@@ -63,6 +64,7 @@ const SIDEBAR_FIT = `.sc-xv-side::-webkit-scrollbar { display: none; }
 // alors que la vue gardait 80vh : sur un Deck (533 px CSS), elle dépassait
 // d'environ 30 px sur la barre du bas. On borne la hauteur à la place réelle
 // entre le haut de la vue et le bas de la fenêtre modale.
+const MODAL_PAD = 6;
 function useFitHeight(marker: { current: HTMLDivElement | null }) {
   const [height, setHeight] = useState<number | null>(null);
   useEffect(() => {
@@ -80,19 +82,21 @@ function useFitHeight(marker: { current: HTMLDivElement | null }) {
       }
       // Measure the modal box itself, not our own top: Steam centres a
       // shorter view vertically, so our top moves with the height we set.
-      let box = m.parentElement, pad = 0;
-      while (box) {
-        const cs = win.getComputedStyle(box);
-        // Only the space above us: the bottom padding is free to use (in
-        // game the view always overlapped it), only the box's edge is not.
-        pad += (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.borderTopWidth) || 0);
-        if (cs.position === "absolute" || cs.position === "fixed") break;
-        box = box.parentElement;
-      }
+      const box = trimModalPadding(m, MODAL_PAD);
       if (!box) return;
+      // Every padding and border counts, bottom included: overlapping the
+      // bottom padding made the modal box scrollable, so a drag or a focus
+      // change slid the whole view.
+      let pad = 0;
+      for (let p = m.parentElement; p; p = p.parentElement) {
+        const cs = win.getComputedStyle(p);
+        pad += (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.borderTopWidth) || 0)
+          + (parseFloat(cs.paddingBottom) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+        if (p === box) break;
+      }
       // clientHeight ignores the opening animation's transform.
       const free = box.clientHeight - pad - 8;
-      const next = Math.round(Math.max(240, Math.min(win.innerHeight * 0.8, free)));
+      const next = Math.round(Math.max(240, free));
       setHeight((h) => (h === next ? h : next));
     };
     fit();
@@ -192,8 +196,10 @@ export function DiscordExpandedModal({ closeModal, serverContent, callContent, s
   // de droite ; L1 recule, R1 avance, B recule puis ferme. Changer de page ne
   // coupe rien — appel, Go Live, direct : c'est seulement l'affichage.
   const [serversFirst] = useUiPreference("servers_first");
-  const sources = sourceOrder(serversFirst);
-  const [nav, setNav] = useState<{ pages: Page[]; index: number }>({ pages: [{ kind: "section", mode: sources[0], id: 0, from: null }], index: 0 });
+  const hiddenNav = useHiddenNav();
+  const vcId: string | null = useSteamcordState()?.vc?.channel_id ?? null;
+  const visibleNav = navOrder(serversFirst).filter((item) => !hiddenNav.has(item) && (item !== "call" || vcId));
+  const [nav, setNav] = useState<{ pages: Page[]; index: number }>({ pages: [{ kind: "section", mode: visibleNav[0] ?? "settings", id: 0, from: null }], index: 0 });
   const navRef = useRef(nav);
   navRef.current = nav;
   const seq = useRef(0);
@@ -238,7 +244,6 @@ export function DiscordExpandedModal({ closeModal, serverContent, callContent, s
   // Rejoindre un appel (salon vocal, MP, événement) → la vue passe sur « Appel en
   // cours » (demande user 15/09). Seulement quand l'appel CHANGE : rester sur
   // une autre page pendant l'appel reste possible, et L1/B ramène d'où l'on vient.
-  const vcId: string | null = useSteamcordState()?.vc?.channel_id ?? null;
   const lastVcId = useRef<string | null>(null);
   useEffect(() => {
     if (vcId && vcId !== lastVcId.current) navigate({ kind: "section", mode: "call" }, true);
@@ -323,14 +328,9 @@ export function DiscordExpandedModal({ closeModal, serverContent, callContent, s
         <style>{SIDEBAR_FIT}</style>
         <div className="sc-xv-brand" style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 8px 17px", fontSize: 18, fontWeight: 800, flexShrink: 0 }}><SteamcordLogo size={32} /> Steamcord</div>
         <div style={{ fontSize: 11, letterSpacing: .8, fontWeight: 700, opacity: .48, padding: "0 10px 7px" }}>{t("xv_navigation")}</div>
-        {[sources[0], "friends" as const, sources[1]].map(section =>
-          <SidebarItem key={section} active={mode === section}
-            icon={section === "dms" ? <IcUser /> : section === "friends" ? <FaUserFriends /> : <IcChat />}
-            label={t(section === "dms" ? "xv_dms" : section === "friends" ? "friends" : "tab_servers")}
-            onPick={() => go(section)} />)}
-        <SidebarItem active={mode === "conversations"} icon={<IcChat />} label={t("conversations_title")} onPick={() => go("conversations")} />
-        <SidebarItem active={mode === "events"} icon={<IcBell />} label={t("events")} badge={eventsBadge} onPick={() => go("events")} />
-        <SidebarItem active={mode === "call"} icon={<IcPhone />} label={t("xv_call")} onPick={() => go("call")} />
+        {visibleNav.map(section =>
+          <SidebarItem key={section} active={mode === section} icon={navIcon(section)} label={navLabel(section)}
+            badge={section === "events" ? eventsBadge : undefined} onPick={() => go(section)} />)}
         <SidebarItem active={mode === "settings"} icon={<IcGear />} label={t("xv_settings")} onPick={() => go("settings")} />
         {/* Retour au panneau (retour user 20/09) : symétrique de l'icône qui
             ouvre cette vue depuis le QAM. Le pense-bête « B · Retour » ne
