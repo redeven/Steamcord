@@ -48,7 +48,7 @@ class ContentErrorBoundary extends Component<{ children: any }, { hasError: bool
 
 import { menuEntryEnabled, patchMenu, setMenuEntryEnabled } from "./patches/menuPatch";
 import { notify, disposeNotifications, installClickHook, uninstallClickHook, getNativeToasts, setNativeToasts, getStreamerMode, setStreamerMode, setLiveSource, StreamerMode, NotifSound, getNotifSound, setNotifSoundCache } from "./notify";
-import { ACCENT, DANGER, ONLINE, Notice, focusHalo, setVeilAlpha } from "./components/Styled";
+import { ACCENT, DANGER, Notice, focusHalo, setVeilAlpha } from "./components/Styled";
 
 // Même contournement que dans VoiceChatViews : les types publiés par @decky/ui
 // pour SliderField ne décrivent pas `bottomSeparator`.
@@ -476,6 +476,7 @@ const setAutoSync = (v: boolean) => {
 
 
 let currentDiscordStatus = "online";
+let discordReady = false;
 const statusListeners = new Set<(s: string) => void>();
 const applyDiscordStatus = async (id: string) => {
   try {
@@ -485,34 +486,49 @@ const applyDiscordStatus = async (id: string) => {
     statusListeners.forEach((fn) => { try { fn(result.status!); } catch { } });
   } catch (e) {
     console.error("[Steamcord] set_discord_status", e);
-    notify({ title: "Steamcord", body: t("status_update_failed") });
+    if (discordReady) notify({ title: "Steamcord", body: t("status_update_failed") });
   }
 };
 
 let _statusLastSteam: number | null = null;
 let _statusTimer: any = null;
-const startStatusSync = () => {
-  if (_statusTimer) return;
-  // Seed le statut Discord courant pour l'UI + comparaison.
+// Seed le statut Discord courant pour l'UI + comparaison.
+const seedDiscordStatus = () =>
   call<[], any>("get_discord_status")
     .then((r) => { if (r?.status) { currentDiscordStatus = r.status; statusListeners.forEach((fn) => fn(r.status)); } })
     .catch(() => { });
-  const tick = () => {
-    if (!getAutoSync()) return; // manuel → le poll n'écrase rien
-    const s = readSteamPersona();
-    if (s !== null && s !== _statusLastSteam) {
-      _statusLastSteam = s;
-      const disc = steamToDiscord(s);
-      if (disc !== currentDiscordStatus) {
-        console.log("[Steamcord] auto: Steam persona " + s + " → Discord " + disc);
-        applyDiscordStatus(disc);
-      }
+const statusTick = () => {
+  if (!discordReady || !getAutoSync()) return; // manuel → le poll n'écrase rien
+  const s = readSteamPersona();
+  if (s !== null && s !== _statusLastSteam) {
+    _statusLastSteam = s;
+    const disc = steamToDiscord(s);
+    if (disc !== currentDiscordStatus) {
+      console.log("[Steamcord] auto: Steam persona " + s + " → Discord " + disc);
+      applyDiscordStatus(disc);
     }
-  };
-  tick();
-  _statusTimer = setInterval(tick, 5000);
+  }
 };
-const stopStatusSync = () => { if (_statusTimer) { clearInterval(_statusTimer); _statusTimer = null; } };
+// Discord off, en attente du mode Jeu ou pas encore connecté : rien à synchroniser.
+// À la (re)connexion, on repart de zéro pour réappliquer le persona Steam courant.
+const onStatusSyncState = (st: any) => {
+  const ready = !!st?.logged_in;
+  if (ready === discordReady) return;
+  discordReady = ready;
+  if (!ready) return;
+  _statusLastSteam = null;
+  seedDiscordStatus().then(statusTick);
+};
+const startStatusSync = () => {
+  if (_statusTimer) return;
+  addEventListener("state", onStatusSyncState);
+  call("get_state").then(onStatusSyncState).catch(() => {});
+  _statusTimer = setInterval(statusTick, 5000);
+};
+const stopStatusSync = () => {
+  removeEventListener("state", onStatusSyncState);
+  if (_statusTimer) { clearInterval(_statusTimer); _statusTimer = null; }
+};
 
 // Pseudo cliquable : avatar + nom + icône du statut courant à droite. Clic →
 // déplie le sélecteur de statut (en ligne). Une sélection manuelle coupe l'auto-sync.
@@ -1047,263 +1063,6 @@ const DiagnosticsSetting = ({ action, label, description }: { action: string; la
     <SR><div style={{fontSize: 11, opacity: 0.65}}>{description}</div></SR>
     {report && <SR><pre style={{fontSize: 11, whiteSpace: "pre-wrap", overflowWrap: "anywhere", userSelect: "text"}}>{report}</pre></SR>}
   </>;
-};
-
-const UpdaterSection = () => {
-  // Défaut OFF, aligné sur le backend : une install passe par la modale de
-  // confirmation de Decky, on ne la fait pas surgir sans que l'user l'ait voulu.
-  const [auto, setAuto] = useState(false);
-  const [status, setStatus] = useState<
-    "idle" | "checking" | "available" | "uptodate" | "updated" | "installing" | "confirm" | "checkfailed" | "failed" | "needsrestart"
-  >("idle");
-  const [updErr, setUpdErr] = useState("");
-  const [latest, setLatest] = useState("");
-  const [current, setCurrent] = useState("");
-  const [url, setUrl] = useState("");
-  const [focused, setFocused] = useState<string | null>(null);
-  const confirmTimer = useRef<any>(null);
-  const latestRef = useRef("");
-  latestRef.current = latest;
-
-  // Une annulation de la modale Decky n'émet AUCUN événement côté loader. En
-  // revanche le frontend de Decky, lui, appelle `utilities/cancel_plugin_install`
-  // : on enveloppe `DeckyBackend.call` le temps de la confirmation pour le voir
-  // passer et rendre le bouton tout de suite, au lieu d'attendre l'expiration du
-  // garde-fou (retour user : le libellé doit partir dès que la fenêtre part).
-  // `call` vit sur le prototype → notre wrapper est une propriété propre qu'un
-  // simple `delete` retire ; on n'enveloppe que pendant l'attente.
-  const cancelHooked = useRef(false);
-  const unhookCancel = () => {
-    const backend: any = (window as any).DeckyBackend;
-    if (!cancelHooked.current || !backend) return;
-    cancelHooked.current = false;
-    try { delete backend.call; } catch {}
-  };
-  const hookCancel = () => {
-    const backend: any = (window as any).DeckyBackend;
-    if (!backend?.call || cancelHooked.current) return;
-    const orig = backend.call.bind(backend);
-    backend.call = (name: string, ...args: any[]) => {
-      if (name === "utilities/cancel_plugin_install") {
-        unhookCancel();
-        if (confirmTimer.current) { clearTimeout(confirmTimer.current); confirmTimer.current = null; }
-        setStatus((s) => (s === "confirm" ? "available" : s));
-      }
-      return orig(name, ...args);
-    };
-    cancelHooked.current = true;
-  };
-
-  useEffect(() => () => {
-    if (confirmTimer.current) clearTimeout(confirmTimer.current);
-    unhookCancel();
-  }, []);
-
-  useEffect(() => {
-    call<[], boolean>("get_autoupdate").then((v) => setAuto(!!v)).catch(() => {});
-  }, []);
-
-  // Suivi d'une install déléguée au loader. Sans ça le bouton restait figé sur
-  // « confirmez dans la fenêtre Decky » même après validation, puisqu'on ne
-  // récupère aucun retour de l'appel (retour user).
-  useEffect(() => {
-    const backend: any = (window as any).DeckyBackend;
-    if (!backend?.addEventListener) return;
-    const onStart = (name: string) => {
-      if (name !== "Steamcord") return;
-      if (confirmTimer.current) { clearTimeout(confirmTimer.current); confirmTimer.current = null; }
-      unhookCancel();
-      setStatus("installing");
-    };
-    const onFinish = (name: string) => {
-      if (name !== "Steamcord") return;
-      unhookCancel();
-      // Decky recharge le plugin dans la foulée ; on remet quand même l'état au
-      // propre au cas où le panneau resterait monté.
-      setCurrent((c) => latestRef.current || c);
-      setStatus("updated");
-    };
-    backend.addEventListener("loader/plugin_download_start", onStart);
-    backend.addEventListener("loader/plugin_download_finish", onFinish);
-    return () => {
-      backend.removeEventListener("loader/plugin_download_start", onStart);
-      backend.removeEventListener("loader/plugin_download_finish", onFinish);
-    };
-  }, []);
-
-  const doCheck = async () => {
-    setStatus("checking");
-    try {
-      const info: any = await call<[], any>("check_update");
-      setCurrent(info?.current || "");
-      if (info?.error) {
-        // Une vérification qui ÉCHOUE (réseau coupé, quota API GitHub épuisé,
-        // GitHub en rade) renvoie update_available:false + error. Sans ce test on
-        // annonçait « vous êtes à jour » alors qu'on n'en savait rien (retour
-        // user : quota épuisé, plugin en 1.18.0, et le QAM affichait « à jour »).
-        setUpdErr(String(info.error));
-        setStatus("checkfailed");
-        return;
-      }
-      if (info?.update_available) {
-        setLatest(info.latest);
-        setUrl(info.url);
-        setStatus("available");
-      } else {
-        setStatus("uptodate");
-      }
-    } catch {
-      setStatus("idle");
-    }
-  };
-
-  const doInstall = async () => {
-    setStatus("installing");
-    setUpdErr("");
-    // ORDRE INVERSÉ le 13/09 : on essaie NOTRE décompression d'abord.
-    //
-    // Decky re-chown le dossier top-level du plugin (et plugin.json) à root à
-    // chaque chargement et n'attribue à l'utilisateur que le contenu : on peut
-    // réécrire les fichiers existants, jamais créer une nouvelle entrée à la
-    // racine (#16, game_overlay/ en 1.18.x). D'où la délégation, jusqu'ici en
-    // premier, à l'installeur de Decky, qui tourne en root.
-    //
-    // Sauf que c'est la route du STORE Decky : après avoir décompressé, elle
-    // déclare l'install à plugins.deckbrew.xyz, qui ne connaît pas nos plugins
-    // → 404 → la suite ne s'exécute pas. Mesuré le 13/09, journal du loader à
-    // l'appui : fichiers écrits, plugin JAMAIS rechargé, et la modale « Mise à
-    // jour en cours » reste figée en travers de l'interface Steam.
-    //
-    // Notre updater sait désormais dire AVANT d'écrire s'il peut tout écrire.
-    // Il traite donc le cas courant, et Decky n'est plus qu'un dernier recours,
-    // pour les releases qui ajoutent vraiment un fichier à la racine.
-    let applyErr = "";
-    try {
-      const r: any = await call<[string], any>("apply_update", url);
-      if (r === true || r?.ok) {
-        // Les fichiers sont écrits — mais RIEN n'est chargé pour autant, et
-        // c'est tout le sujet de #52 : « je clique, il ne se passe rien », puis
-        // la bonne version apparaît après un redémarrage du Deck.
-        //
-        // Le backend ne peut pas recharger. Mesuré le 22/09, deux causes
-        // empilées : le loader est un bundle PyInstaller et lègue son
-        // LD_LIBRARY_PATH à nos backends, si bien que `systemctl` ne démarre
-        // même pas (libcrypto du bundle) ; et une fois cet environnement
-        // nettoyé, polkit refuse l'unité SYSTÈME à un plugin non root.
-        // Personne ne lisait ce code de retour, d'où le silence complet.
-        //
-        // Le loader, LUI, tourne en root : sa route interne loader/reload_plugin
-        // arrête notre backend, le réimporte depuis les fichiers neufs, puis
-        // fait recharger dist/index.js au frontend. Rien à voir avec
-        // utilities/install_plugin, la route du Store, qui se perd sur un 404
-        // deckbrew et laisse une modale figée (13/09).
-        const backend: any = (window as any).DeckyBackend;
-        if (backend?.call) {
-          try {
-            await backend.call("loader/reload_plugin", "Steamcord");
-            // Le panneau à l'écran n'est PAS remonté par le rechargement : Steam
-            // garde l'arbre React déjà monté, et il restait donc figé sur
-            // « Installation… » — vu à l'écran le 22/09, alors même que le
-            // plugin venait d'être réimporté des deux côtés. C'est très
-            // exactement le « je clique et il ne se passe rien » de #52, donc on
-            // finit le parcours nous-mêmes. Le nouveau code sert dès la
-            // prochaine ouverture du menu.
-            // #52 (bastiHST90, 24/09) : finir sur « À jour (x) » ne se
-            // distinguait pas d'un clic resté sans effet — il a cru que rien
-            // ne s'était passé. Un état à part dit que ça a marché, et quoi faire.
-            setCurrent(latest);
-            setStatus("updated");
-            return;
-          } catch {
-            // Decky trop ancien pour cette route : on le dit, au lieu de laisser
-            // le bouton figé sur « Installation… » pour toujours.
-          }
-        }
-        setStatus("needsrestart");
-        return;
-      }
-      applyErr = r?.error || "";
-    } catch {
-      applyErr = "";
-    }
-
-    // Dernier recours. Il écrira les fichiers, mais sa modale peut rester
-    // ouverte : le minuteur rend le bouton utilisable quoi qu'il arrive.
-    const backend: any = (window as any).DeckyBackend;
-    if (backend?.call) {
-      try {
-        // (artifact, name, version, hash, install_type) — 2 = InstallType.UPDATE
-        await backend.call("utilities/install_plugin", url, "Steamcord", latest, "", 2);
-        setStatus("confirm");
-        hookCancel();
-        if (confirmTimer.current) clearTimeout(confirmTimer.current);
-        confirmTimer.current = setTimeout(() => {
-          confirmTimer.current = null;
-          unhookCancel();
-          setStatus((s) => (s === "confirm" ? "available" : s));
-        }, 30000);
-        return;
-      } catch {
-        // Loader trop ancien / route absente.
-      }
-    }
-    setUpdErr(applyErr);
-    setStatus("failed");
-  };
-
-  const onToggle = (v: boolean) => {
-    setAuto(v);
-    call<[boolean], boolean>("set_autoupdate", v).catch(() => {});
-  };
-
-  const label =
-    status === "checking" ? t("update_checking")
-    : status === "installing" ? t("update_installing")
-    : status === "confirm" ? t("update_confirm_prompt")
-    : status === "available" ? t("update_install", { v: latest })
-    : status === "uptodate" ? t("update_up_to_date", { v: current })
-    : status === "updated" ? t("update_done", { v: current })
-    : status === "checkfailed" ? t("update_check_failed")
-    : status === "failed" ? t("update_failed")
-    : status === "needsrestart" ? t("update_needs_restart")
-    : t("update_check");
-
-  return (
-    <>
-      <SR>
-        <ToggleField
-          label={t("update_auto")}
-          checked={auto}
-          onChange={onToggle}
-          bottomSeparator="none"
-        />
-      </SR>
-      <SR>
-        <WideBtn
-          onClick={status === "available" ? doInstall : doCheck}
-          focused={focused === "upd"}
-          onFocus={() => setFocused("upd")}
-          onBlur={() => setFocused((f) => (f === "upd" ? null : f))}
-        >
-          {status === "failed" ? <IcWarn /> : <IcRefresh />} {label}
-        </WideBtn>
-      </SR>
-      {status === "updated" ? (
-        <SR>
-          <div style={{ fontSize: "11px", color: ONLINE, padding: "2px 4px", lineHeight: 1.35 }}>
-            {t("update_done_note", { v: current })}
-          </div>
-        </SR>
-      ) : null}
-      {(status === "failed" || status === "checkfailed") && updErr ? (
-        <SR>
-          <div style={{ fontSize: "11px", opacity: 0.8, padding: "2px 4px", wordBreak: "break-word" }}>
-            {updErr}
-          </div>
-        </SR>
-      ) : null}
-    </>
-  );
 };
 
 // Environnement d'affichage : "desktop" (KWin = Bureau/Big Picture) vs
@@ -2431,9 +2190,6 @@ const CfgCatContent = ({ cat }: { cat: CfgCat }) => {
       <CfgHead icon={<IcGear />}>{t("proxy_section")}</CfgHead>
       <ProxySection />
       <hr />
-      <CfgHead icon={<IcRefresh />}>{t("config_updates")}</CfgHead>
-      <UpdaterSection />
-      <hr />
       <AboutSection />
     </>;
   }
@@ -2634,30 +2390,6 @@ export default definePlugin(() => {
   };
   addEventListener("webrtc", webrtcEventListener);
 
-  // #88 #102 : une mise à jour automatique est écrite sur le disque, mais le
-  // backend ne peut pas se recharger (le loader est à root) : l'ancien code
-  // tournait jusqu'au prochain démarrage, sous le nouveau numéro de version et
-  // avec ce panneau-ci déjà neuf. Le loader, lui, peut recharger le plugin ; on
-  // le lui demande une seule fois par version, pour ne jamais boucler.
-  const reloadOnce = (key: string, why: unknown) => {
-    const w = window as any;
-    if (w.__scReloadTried === key) return;
-    w.__scReloadTried = key;
-    console.log("[Steamcord] backend older than the installed files — asking the loader to reload", why);
-    w.DeckyBackend?.call?.("loader/reload_plugin", "Steamcord")?.catch?.(() => {});
-  };
-  const reloadIfPending = () => {
-    call<[], { pending?: boolean; installed?: string }>("get_reload_pending").then((r) => {
-      if (r?.pending) reloadOnce(String(r.installed), r);
-    }).catch((e) => {
-      // Un backend d'avant 1.45.8 n'a pas cette méthode : c'est justement
-      // l'ancien code qui tourne sous ce panneau neuf.
-      if (/get_reload_pending/.test(String((e as any)?.pythonTraceback ?? "") + String(e))) reloadOnce("legacy", e);
-    });
-  };
-  reloadIfPending();
-  addEventListener("reload_pending", reloadIfPending);
-
   // Réception vidéo (voir le Go Live/cam des autres dans leur bloc).
   initVideoRelay();
   startVideoVisibility();
@@ -2761,7 +2493,6 @@ export default definePlugin(() => {
       stopStatusSync();
       releaseKeepAwake();
       removeEventListener("webrtc", webrtcEventListener);
-      removeEventListener("reload_pending", reloadIfPending);
       try {
         appLifetimeUnregister();
         settingsChangeUnregister();

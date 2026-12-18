@@ -1,18 +1,13 @@
 """#114: local services stay on localhost and only answer the injected client,
-the Vesktop debugging port refuses web origins, the ScreenCast portal only
-serves our Vesktop, and update archives with unsafe entries are refused."""
-import io
+the Vesktop debugging port refuses web origins, and the ScreenCast portal only
+serves our Vesktop."""
 import os
-import re
-import sys
 import types
 import unittest
-import zipfile
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULTS = ROOT / "defaults"
 
 
 def read(rel):
@@ -105,37 +100,6 @@ class PortalCallerTests(unittest.TestCase):
         self.assertFalse(self.check(
             "0::/user.slice/app.slice/app-flatpak-dev.vencord.Vesktop-1.scope\n",
             "/app/bin/vesktop/vesktop.bin", uid=os.getuid() + 1))
-
-
-def load_updater():
-    sys.path.insert(0, str(DEFAULTS))
-    sys.modules.setdefault("decky", types.SimpleNamespace(logger=None, DECKY_PLUGIN_DIR="/tmp"))
-    import updater  # noqa: E402
-    return updater
-
-
-def archive(*entries):
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as z:
-        for name, link in entries:
-            info = zipfile.ZipInfo(name)
-            if link:
-                info.external_attr = 0o120777 << 16
-            z.writestr(info, "x")
-    return zipfile.ZipFile(buf)
-
-
-class UpdateArchiveTests(unittest.TestCase):
-    def test_normal_release_layout_passes(self):
-        load_updater()._check_members(archive(("Steamcord/main.py", False), ("Steamcord/dist/index.js", False)))
-
-    def test_unsafe_entries_are_refused(self):
-        check = load_updater()._check_members
-        for entry in (("../evil", False), ("Steamcord/../../evil", False), ("/etc/evil", False),
-                      ("C:/evil", False), ("Steamcord/link", True)):
-            with self.subTest(entry=entry[0]):
-                with self.assertRaises(ValueError):
-                    check(archive(entry))
 
 
 if __name__ == "__main__":

@@ -22,11 +22,13 @@ async function main() {
   const ts=require('typescript');
   const seen=[], notices=[];
   let response={};
-  const uiContext={currentDiscordStatus:'idle',statusListeners:new Set([id=>seen.push(id)]),call:async()=>response,notify:n=>notices.push(n),t:key=>key,console:{error(){}}};
+  const uiContext={discordReady:true,currentDiscordStatus:'idle',statusListeners:new Set([id=>seen.push(id)]),call:async()=>response,notify:n=>notices.push(n),t:key=>key,console:{error(){}}};
   vm.createContext(uiContext);
   vm.runInContext(ts.transpileModule(apply+';globalThis.apply=applyDiscordStatus;',{compilerOptions:{target:ts.ScriptTarget.ES2020}}).outputText,uiContext);
   await uiContext.apply('online');
   assert.equal(uiContext.currentDiscordStatus,'idle');assert.equal(seen.length,0);assert.equal(notices.length,1);
+  uiContext.discordReady=false;await uiContext.apply('online');
+  assert.equal(notices.length,1,'no failure notice while Discord is off or not logged in');uiContext.discordReady=true;
   response={status:'online'};await uiContext.apply('online');
   assert.equal(uiContext.currentDiscordStatus,'online');assert.deepEqual(seen,['online']);
 

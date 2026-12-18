@@ -24,7 +24,7 @@ jobs:
         run: python -m unittest discover -s tests -p "test_windows*.py" -v
       - name: Test status and conversation backend
         run: python -m unittest discover -s tests -p test_status_shortcuts.py -v
-      - name: Test local endpoint authentication and update integrity
+      - name: Test local endpoint authentication
         run: |
           python -m unittest discover -s tests -p test_stream_quality_defaults.py -v
           python -m unittest discover -s tests -p test_mic_after_desktop.py -v
@@ -33,7 +33,6 @@ jobs:
           python -m unittest discover -s tests -p test_login_ready.py -v
           python -m unittest discover -s tests -p test_stream_notifications.py -v
           python -m unittest discover -s tests -p test_steam_view.py -v
-          python -m unittest discover -s tests -p test_updater_integrity.py -v
       - name: Test cloud game detection boundaries
         run: python -m unittest discover -s tests -p test_cloud_game.py -v
       - name: Test support diagnostics and overlay boundaries
@@ -103,7 +102,6 @@ jobs:
           python3 -m unittest discover -s tests -p test_chatmix_events.py -v
           python3 -m unittest discover -s tests -p test_mic_after_desktop.py -v
           python3 -m unittest discover -s tests -p test_video_foreground.py -v
-          python3 -m unittest discover -s tests -p test_updater_integrity.py -v
           node --test tests/test-video-overlay-regressions.cjs
           python3 -m unittest discover -s tests -p test_cloud_game.py -v
           python3 -m unittest discover -s tests -p test_support_diagnostics.py -v

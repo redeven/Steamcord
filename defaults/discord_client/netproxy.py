@@ -7,9 +7,8 @@ in Settings ▸ Proxy and reaches three places:
 * **Vesktop / Discord.** Chromium takes `--proxy-server` (see
   `chromium_flags()`), so the gateway WebSocket, the login, the CDN and Go Live
   signalling all go through the proxy.
-* **Steamcord's own requests.** The updater (GitHub), the QR-login exchange
-  with Discord, attachment downloads and the Windows Vesktop download all use
-  `aiohttp_proxy()` / `urllib_opener()`.
+* **Steamcord's own requests.** The QR-login exchange with Discord, attachment
+  downloads and the Windows Vesktop download all use `aiohttp_proxy()`.
 * **Helper processes** that fetch images (the in-game overlay): `env()`.
 
 Why a local bridge instead of pointing Chromium straight at the proxy? Two of
@@ -319,32 +318,12 @@ def aiohttp_proxy(cfg=None, bridge=None):
 
 
 def client_proxy_url(cfg=None):
-    """Proxy URL for a client that cannot start the bridge itself — urllib run
-    in a worker thread (the updater). The bridge when it is up, else the
-    upstream proxy directly; a login only survives the first case for SOCKS."""
+    """Proxy URL for a client that cannot start the bridge itself. The bridge
+    when it is up, else the upstream proxy directly; a login only survives the first case for SOCKS."""
     cfg = cfg if cfg is not None else load()
     if not is_active(cfg):
         return None
     return bridge_url() or _upstream_url(cfg)
-
-
-def urllib_opener(cfg=None, bridge=None):
-    """A urllib opener that routes through the proxy, or None (use urlopen)."""
-    import urllib.request
-
-    cfg = cfg if cfg is not None else load()
-    url = client_proxy_url(cfg) if bridge is None else aiohttp_proxy(cfg, bridge)
-    if not url:
-        return None
-    # ProxyHandler understands credentials in the URL for Basic auth; that is
-    # what the bridge would add anyway, and it covers urllib's missing
-    # authenticated-proxy support. The HTTPS handler is built here because
-    # `open()` cannot take `context=` — the updater needs the system CA store.
-    import ssl as _ssl
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": url, "https": url}),
-        urllib.request.HTTPSHandler(context=_ssl_context() or _ssl.create_default_context()),
-    )
 
 
 # ── local bridge ────────────────────────────────────────────────────────────
@@ -737,7 +716,7 @@ def _close(writer):
 
 def _ssl_context():
     """System CA store: Decky's embedded Python ships no bundle (same trap as
-    the updater and the attachment save). Never disables verification."""
+    the attachment save). Never disables verification."""
     for ca in ("/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.crt",
                "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"):
         if os.path.exists(ca):

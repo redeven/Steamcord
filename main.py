@@ -9,7 +9,7 @@ from aiohttp.web import (  # type: ignore
 from asyncio import sleep, create_task, create_subprocess_exec, wait_for
 import signal
 import aiohttp_cors  # type: ignore
-from json import dumps
+from json import dumps, loads
 from pathlib import Path
 import tempfile
 from subprocess import PIPE, DEVNULL
@@ -36,7 +36,7 @@ from logging import INFO
 # defaults/ EN PREMIER : le deploy local ne synchronise QUE defaults/, la copie
 # racine (extraite du zip de release) reste figée. Sans cette priorité, un fix
 # dans discord_client/ ou tab_utils/ ne prenait effet qu'à la release suivante —
-# même piège que updater.py/vesktop.py (chargés explicitement plus bas), mais
+# même piège que vesktop.py (chargé explicitement plus bas), mais
 # invisible : les notifs perdues venaient du VIEUX _rpc_notification racine.
 sys.path.insert(0, str(Path(DECKY_PLUGIN_DIR) / "defaults"))
 sys.path.append(DECKY_PLUGIN_DIR)
@@ -73,27 +73,22 @@ from tab_utils.tab import (
 from tab_utils.cdp import Tab, get_tab
 from discord_client.event_handler import EventHandler
 
-# Decky enregistre son PROPRE module `updater` dans sys.modules, donc un simple
-# `import updater` renvoie CELUI-LÀ (qui n'a pas is_autoupdate_enabled) au lieu du
-# updater.py du plugin → l'auto-update a silencieusement cassé après une MAJ Decky
-# ("module 'decky_loader.updater' has no attribute 'is_autoupdate_enabled'"). On
-# charge notre fichier explicitement par chemin (nom unique) pour éviter la collision.
 import importlib.util as _ilu
-# Charger depuis defaults/ (toujours synchronisé par le deploy + présent dans le zip)
-# plutôt que la copie racine ; nom de module unique pour éviter la collision Decky.
-_upath = Path(DECKY_PLUGIN_DIR) / "defaults" / "updater.py"
-if not _upath.exists():
-    _upath = Path(DECKY_PLUGIN_DIR) / "updater.py"
-_uspec = _ilu.spec_from_file_location("sc_updater", str(_upath))
-updater = _ilu.module_from_spec(_uspec)
-_uspec.loader.exec_module(updater)
-# Version du code réellement chargé. package.json peut être plus récent : la
-# mise à jour automatique écrit les fichiers mais ne peut pas recharger ce
-# backend (le loader est à root). Le numéro lu sur le disque annonçait alors la
-# nouvelle version pendant que l'ancien code tournait (#88, #102).
-RUNNING_VERSION = updater.get_current_version()
 
-# vesktop.py a le MÊME problème que updater.py : le deploy synchronise defaults/
+
+def _installed_version() -> str:
+    # The installed version lives in package.json (plugin.json has no version field).
+    try:
+        data = loads((Path(DECKY_PLUGIN_DIR) / "package.json").read_text(encoding="utf-8"))
+        return str(data.get("version", "0.0.0"))
+    except Exception as e:
+        logger.warning(f"cannot read current version: {e}")
+        return "0.0.0"
+
+
+RUNNING_VERSION = _installed_version()
+
+# vesktop.py : le deploy synchronise defaults/
 # mais PAS la copie racine → `import vesktop` chargeait une version figée au
 # 2026-06-28 (avec runImmediately, sans launchdiag). On charge defaults/vesktop.py
 # et on l'enregistre dans sys.modules AVANT tout `import vesktop` : sys.modules
@@ -735,28 +730,6 @@ def _list_videos(cap=40):
     return found[:cap]
 
 
-# Nombre de vérifications de release et délai entre deux. La vérif part quelques
-# secondes après le backend, c'est-à-dire souvent AVANT que le réseau soit
-# joignable : les journaux de la machine de test montrent trois démarrages sur
-# quatre qui meurent sur « Temporary failure in name resolution ». Rien ne
-# réessayait, donc le plugin restait sur sa version jusqu'au démarrage
-# suivant — qui échouait de la même façon.
-UPDATE_CHECK_TRIES = 10
-UPDATE_CHECK_DELAY_S = 30
-
-
-async def _recheck(updater):
-    """`updater.check()`, réessayé tant que c'est le réseau qui manque."""
-    from asyncio import sleep as _sleep
-    info = await updater.check()
-    for _ in range(UPDATE_CHECK_TRIES - 1):
-        if not info.get("error"):
-            break
-        await _sleep(UPDATE_CHECK_DELAY_S)
-        info = await updater.check()
-    return info
-
-
 def _decky_loader_identity():
     """(pid, start time) of the Decky Loader process this backend runs under, or
     None (not on Linux, or not started by Decky)."""
@@ -1061,7 +1034,6 @@ class Plugin:
         else:
             await cls._start_linux_helpers()
         create_task(cls._remote_auth_watcher())
-        create_task(cls._autoupdate_check())
         cls._load_audio_cfg()
         cls.evt_handler.on_logged_in = cls._on_logged_in
         cls.evt_handler.on_own_stream_stop = cls._golive_ended
@@ -1204,118 +1176,8 @@ class Plugin:
             logger.debug(f"toast failed: {e}")
 
     @classmethod
-    async def _autoupdate_check(cls):
-        # Vérification non bloquante au démarrage. Une maj disponible est TOUJOURS
-        # notifiée (avant, le toast n'existait que si l'auto-update était off, or
-        # il était on par défaut → l'utilisateur n'était jamais prévenu, il voyait
-        # juste une install se déclencher ou échouer).
-        try:
-            info = await _recheck(updater)
-            if not info.get("update_available"):
-                return
-            # Toasts en ANGLAIS : même règle que le script v4l2 — ils partent
-            # chez tous les users, quelle que soit la langue du QAM.
-            await cls._toast(
-                "Steamcord",
-                f"Update {info['latest']} available — install it from the Quick Access Menu",
-            )
-            if not updater.is_autoupdate_enabled():
-                logger.info(
-                    f"[updater] {info['latest']} available (have {info['current']}); "
-                    "autoupdate off — notifying only"
-                )
-                return
-            logger.info(
-                f"[updater] {info['latest']} available (have {info['current']}); auto-applying"
-            )
-            # ⛔ On NE délègue PLUS à `utilities/install_plugin`. C'est la route
-            # du Store Decky : elle décompresse, puis déclare l'install à
-            # plugins.deckbrew.xyz — qui ne connaît pas nos plugins, puisqu'on a
-            # choisi de ne pas y être. 404, et la suite ne s'exécute pas :
-            # fichiers écrits, plugin JAMAIS rechargé, et une modale « Mise à
-            # jour en cours » figée en travers de l'interface Steam. Mesuré le
-            # 13/09 sur BC250-Toolkit, journal du loader à l'appui.
-            #
-            # On applique donc nous-mêmes. Le dossier du plugin est à root, mais
-            # les fichiers dedans nous appartiennent (sauf plugin.json) :
-            # l'updater trie ce qu'il peut écrire AVANT de commencer, au lieu de
-            # s'arrêter au milieu en laissant un plugin à moitié à jour.
-            #
-            # apply() renvoie un dict {"ok": bool, "error"?} — un simple `if` était
-            # toujours vrai (dict non vide), donc un échec toastait « installée » et
-            # redémarrait le loader pour rien.
-            res = await updater.apply(info["url"])
-            if res.get("ok"):
-                if updater.restart_loader():
-                    await cls._toast("Steamcord", "Update installed — reloading…")
-                    await sleep(2)
-                    return
-                # Le redémarrage est REFUSÉ à tout plugin non root (mesuré le
-                # 22/09). L'ancien toast annonçait un rechargement qui n'arrivait
-                # jamais ; la mise à jour est bien posée sur le disque, mais elle
-                # ne prendra effet qu'au prochain démarrage de Steam. On le dit.
-                logger.info(
-                    f"[updater] {info['latest']} written to disk; loader restart "
-                    "refused (plugin is not root) — the panel asks the loader to reload"
-                )
-                # Le panneau, lui, peut demander ce rechargement au loader : il
-                # le fait dès qu'il est chargé (get_reload_pending), ou tout de
-                # suite s'il l'est déjà.
-                await emit("reload_pending", {"version": info["latest"]})
-                await cls._toast("Steamcord", f"Update {info['latest']} installed — reloading…")
-                return
-            # Les DEUX chemins ont échoué. Le toast disait « Update failed: <errno> »
-            # et s'arrêtait là : l'utilisateur n'avait aucun moyen de savoir que la
-            # seule issue est une install manuelle, et l'échec ne se reproduisait
-            # plus avant le prochain démarrage. Les logs de ZyreonX (#42) montrent
-            # trois sessions de suite passées en 1.30.0 pour cette raison exacte,
-            # pendant qu'on lui demandait de tester une 1.31.
-            logger.warning(
-                f"[updater] les deux chemins ont échoué ({res.get('error', '?')}) — "
-                "install manuelle requise (Developer Mode → Install plugin from URL)"
-            )
-            await cls._toast(
-                "Steamcord",
-                f"Update to {info['latest']} could not be applied automatically. "
-                "Install it from Decky → Developer → Install plugin from URL.",
-            )
-        except Exception as e:
-            logger.warning(f"[updater] auto-check error: {e}")
-
-    @classmethod
-    async def check_update(cls):
-        return await updater.check()
-
-    @classmethod
     async def get_version(cls):
-        return updater.get_current_version()
-
-    @classmethod
-    async def get_reload_pending(cls):
-        """Fichiers d'une autre version que le code chargé : le panneau demande
-        au loader (root) de recharger le plugin, ce que ce backend ne peut pas."""
-        installed = updater.get_current_version()
-        return {"running": RUNNING_VERSION, "installed": installed,
-                "pending": installed != "0.0.0" and installed != RUNNING_VERSION}
-
-    @classmethod
-    async def apply_update(cls, url):
-        res = await updater.apply(url)
-        # Écrire les fichiers ne suffit pas, encore faut-il RECHARGER — et on ne
-        # redémarre plus plugin_loader d'ici. D'abord parce que ce backend n'en a
-        # pas le droit (voir restart_loader : bibliothèques du bundle PyInstaller
-        # puis polkit), ensuite parce que ce serait démesuré : ça relance TOUS les
-        # plugins. Le frontend, lui, peut demander au loader de recharger CE
-        # plugin seul. On ne toaste donc plus « reloading… », ce qui était faux.
-        return res
-
-    @classmethod
-    async def get_autoupdate(cls):
-        return updater.is_autoupdate_enabled()
-
-    @classmethod
-    async def set_autoupdate(cls, enabled):
-        return updater.set_autoupdate_enabled(enabled)
+        return RUNNING_VERSION
 
     @classmethod
     async def _openkb(cls, request):
@@ -1673,9 +1535,8 @@ class Plugin:
         """Le Python embarqué de plugin_loader (PyInstaller) n'embarque AUCUN
         bundle CA : toute requête TLS échoue en CERTIFICATE_VERIFY_FAILED, y
         compris vers le CDN de Discord (constaté le 06/09 au premier
-        enregistrement de pièce jointe). Même recette que l'updater : on désigne
-        explicitement le magasin du système. On ne désactive JAMAIS la
-        vérification — le but est de récupérer un fichier, pas de l'accepter de
+        enregistrement de pièce jointe). On désigne explicitement le magasin du
+        système. On ne désactive JAMAIS la vérification — le but est de récupérer un fichier, pas de l'accepter de
         n'importe qui."""
         import ssl
         # Ordre : le chemin Fedora/Bazzite historique n'existe PAS sur cette
@@ -3214,9 +3075,6 @@ class Plugin:
     def _diagnostic_system(cls):
         import platform
         data = {"host": host.NAME, "kernel": platform.release(), "steamcord_version": RUNNING_VERSION}
-        installed = updater.get_current_version()
-        if installed != RUNNING_VERSION:
-            data["installed_version"] = installed
         if host.WINDOWS:
             release, version, _, _ = platform.win32_ver()
             data["windows"] = {"release": release, "version": version or platform.version()}
